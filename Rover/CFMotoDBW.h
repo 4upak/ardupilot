@@ -59,6 +59,12 @@ private:
         settling_end,
     };
 
+    enum class GasCalibrationState : uint8_t {
+        idle,
+        running,
+        fault,
+    };
+
     struct CalibrationInterval {
         uint16_t low_pwm = 0;
         uint16_t high_pwm = 0;
@@ -138,6 +144,8 @@ private:
     AP_Int16 _calibration_max_pwm;
     AP_Int8 _calibration_step_pwm;
     AP_Int16 _calibration_period_ms;
+    AP_Int8 _gas_calibration_command;
+    AP_Int8 _gas_calibration_pwm_channel;
     Gear _selected_gear;
     Gear _target_gear = Gear::neutral;
     ShiftState _shift_state = ShiftState::steady;
@@ -186,6 +194,11 @@ private:
     uint16_t _calibration_mean_low[5]{};
     uint16_t _calibration_mean_high[5]{};
     uint16_t _calibration_candidate[5]{};
+    GasCalibrationState _gas_calibration_state = GasCalibrationState::idle;
+    int8_t _gas_calibration_error = 0;
+    uint16_t _gas_calibration_pwm = 1500;
+    uint32_t _last_gas_calibration_publish_ms = 0;
+    bool _gas_calibration_shutdown_latched = false;
 
     static constexpr uint16_t PWM_MIN = 800;
     static constexpr uint16_t PWM_MAX = 2200;
@@ -206,6 +219,7 @@ private:
     [[nodiscard]] bool gear_feedback_matches() const;
     [[nodiscard]] bool gear_feedback_matches(Gear gear) const;
     [[nodiscard]] bool rc_switch_high(const AP_Int8 &channel_parameter) const;
+    [[nodiscard]] uint16_t rc_channel_pwm(const AP_Int8 &channel_parameter) const;
     [[nodiscard]] float rc_channel_positive_pct(const AP_Int8 &channel_parameter) const;
     [[nodiscard]] float throttle_limit_pct() const;
     [[nodiscard]] bool rpm_below(const AP_Int8 &instance_parameter, const AP_Int32 &limit_parameter) const;
@@ -238,10 +252,19 @@ private:
     [[nodiscard]] bool finish_calibration();
     [[nodiscard]] bool update_calibration(bool armed, bool failsafe, bool throttle_is_neutral,
                                           float ground_speed, uint32_t now_ms);
+    [[nodiscard]] bool gear_positions_calibrated() const;
+    [[nodiscard]] bool gas_calibration_safety_ok(bool armed, bool failsafe, float ground_speed,
+                                                 int8_t &error) const;
+    void start_gas_calibration();
+    void abort_gas_calibration(int8_t error);
+    void publish_gas_calibration(uint32_t now_ms);
+    [[nodiscard]] bool update_gas_calibration(bool armed, bool failsafe, float ground_speed,
+                                              uint32_t now_ms);
     void write_outputs(const Outputs &outputs) const;
     void start_shift(Gear target, uint32_t now_ms);
     void update_shift(Gear requested, bool throttle_is_neutral, float ground_speed, uint32_t now_ms);
-    void update_engine(bool armed, bool failsafe, bool throttle_is_neutral, float ground_speed, uint32_t now_ms);
+    void update_engine(bool armed, bool failsafe, bool throttle_is_neutral, float ground_speed,
+                       uint32_t now_ms, bool gas_calibration_active);
     void update_driveline(bool failsafe, bool throttle_is_neutral, float ground_speed);
     void update_accessories(bool failsafe);
     void set_relay(uint8_t relay_index, bool enabled) const;

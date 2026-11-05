@@ -495,6 +495,20 @@ const AP_Param::GroupInfo CFMotoDBW::var_info[] = {
     // @User: Advanced
     AP_GROUPINFO("CAL_MS", 61, CFMotoDBW, _calibration_period_ms, 20),
 
+    // @Param: GCL_CMD
+    // @DisplayName: Gas calibration command
+    // @Description: One-shot command. Set to 1 to start or 2 to abort guarded gas calibration while DISARMED. Firmware resets this parameter to zero after consuming it.
+    // @Values: 0:Idle,1:Start,2:Abort
+    // @User: Advanced
+    AP_GROUPINFO("GCL_CMD", 62, CFMotoDBW, _gas_calibration_command, 0),
+
+    // @Param: GCL_CH
+    // @DisplayName: Gas calibration PWM command channel
+    // @Description: Browser-local RC override channel carrying the requested gas actuator PWM during calibration.
+    // @Range: 1 16
+    // @User: Advanced
+    AP_GROUPINFO("GCL_CH", 63, CFMotoDBW, _gas_calibration_pwm_channel, 15),
+
     AP_GROUPEND
 };
 
@@ -754,6 +768,20 @@ bool CFMotoDBW::rc_switch_high(const AP_Int8 &channel_parameter) const
     }
     const RC_Channel *channel = ::rc().channel(static_cast<uint8_t>(channel_number - 1));
     return channel != nullptr && channel->get_radio_in() >= 1700;
+}
+
+uint16_t CFMotoDBW::rc_channel_pwm(const AP_Int8 &channel_parameter) const
+{
+    const int8_t channel_number = channel_parameter.get();
+    if (channel_number < 1 || channel_number > 16) {
+        return 0;
+    }
+    const RC_Channel *channel = ::rc().channel(static_cast<uint8_t>(channel_number - 1));
+    if (channel == nullptr) {
+        return 0;
+    }
+    const uint16_t pwm = channel->get_radio_in();
+    return pwm >= PWM_MIN && pwm <= PWM_MAX ? pwm : 0;
 }
 
 float CFMotoDBW::rc_channel_positive_pct(const AP_Int8 &channel_parameter) const
@@ -1160,6 +1188,9 @@ bool CFMotoDBW::calibration_safety_ok(bool armed, bool failsafe, bool throttle_i
         error = 2;
     } else if (_enable.get() != 0) {
         error = 3;
+    } else if (_gas_calibration_state == GasCalibrationState::running ||
+               _gas_calibration_command.get() != 0) {
+        error = 18;
     } else if (!calibration_deadman()) {
         error = 4;
     } else if (!isfinite(ground_speed) || fabsf(ground_speed) > MAX(_shift_speed_max.get(), 0.0f)) {
@@ -1597,7 +1628,152 @@ void CFMotoDBW::update_shift(Gear requested, bool throttle_is_neutral, float gro
     }
 }
 
-void CFMotoDBW::update_engine(bool armed, bool failsafe, bool throttle_is_neutral, float ground_speed, uint32_t now_ms)
+bool CFMotoDBW::gear_positions_calibrated() const
+{
+    const uint16_t positions[] {
+        constrained_pwm(_gear_park_pwm),
+        constrained_pwm(_gear_reverse_pwm),
+        constrained_pwm(_gear_neutral_pwm),
+        constrained_pwm(_gear_high_pwm),
+        constrained_pwm(_gear_low_pwm),
+    };
+    for (uint8_t i = 0; i < ARRAY_SIZE(positions); i++) {
+        for (uint8_t j = i + 1; j < ARRAY_SIZE(positions); j++) {
+            if (positions[i] == positions[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool CFMotoDBW::gas_calibration_safety_ok(bool armed, bool failsafe, float ground_speed,
+                                          int8_t &error) const
+{
+    error = 0;
+    if (armed) {
+        error = 1;
+    } else if (failsafe) {
+        error = 2;
+    } else if (_enable.get() != 0) {
+        error = 3;
+    } else if (!gear_positions_calibrated()) {
+        error = 4;
+    } else if (!telemetry_enabled() || !telemetry_healthy()) {
+        error = 5;
+    } else if (_telemetry_gear != Gear::park && _telemetry_gear != Gear::neutral) {
+        error = 6;
+    } else if (!isfinite(ground_speed) || fabsf(ground_speed) > MAX(_shift_speed_max.get(), 0.0f)) {
+        error = 7;
+    } else if (!rc_switch_high(_calibration_rc_channel)) {
+        error = 8;
+    } else if (_calibration_state == CalibrationState::running || _calibration_command.get() != 0) {
+        error = 9;
+    } else if (_engine_enable.get() == 0 || _engine_rpm_instance.get() < 1 ||
+               _engine_rpm_instance.get() > 2) {
+        error = 10;
+    } else if (_gas_calibration_pwm_channel.get() < 1 || _gas_calibration_pwm_channel.get() > 16 ||
+               _calibration_rc_channel.get() < 1 || _calibration_rc_channel.get() > 16 ||
+               _gas_calibration_pwm_channel.get() == _calibration_rc_channel.get()) {
+        error = 11;
+    } else if (!SRV_Channels::function_assigned(SRV_Channel::k_scripting1) ||
+               !SRV_Channels::function_assigned(SRV_Channel::k_scripting2) ||
+               !SRV_Channels::function_assigned(SRV_Channel::k_scripting3)) {
+        error = 12;
+    } else {
+        AP_Relay *relay = AP::relay();
+        if (relay == nullptr || !relay->enabled(0) || !relay->enabled(1)) {
+            error = 13;
+        }
+    }
+    return error == 0;
+}
+
+void CFMotoDBW::start_gas_calibration()
+{
+    _gas_calibration_state = GasCalibrationState::running;
+    _gas_calibration_error = 0;
+    _gas_calibration_pwm = constrained_pwm(_gas_idle_pwm);
+    _gas_calibration_shutdown_latched = false;
+    _selected_gear = _telemetry_gear;
+    _target_gear = _telemetry_gear;
+    _shift_state = ShiftState::steady;
+    gcs().send_text(MAV_SEVERITY_NOTICE, "Gas calibration started");
+}
+
+void CFMotoDBW::abort_gas_calibration(int8_t error)
+{
+    _gas_calibration_state = GasCalibrationState::fault;
+    _gas_calibration_error = error;
+    _gas_calibration_pwm = constrained_pwm(_gas_idle_pwm);
+    _gas_calibration_shutdown_latched = true;
+    set_relay(1, false);
+    set_relay(0, false);
+    _engine_state = EngineState::off;
+    _engine_retry_count = 0;
+    gcs().send_text(MAV_SEVERITY_WARNING, "Gas calibration stopped (%d)", static_cast<int>(error));
+}
+
+void CFMotoDBW::publish_gas_calibration(uint32_t now_ms)
+{
+    if (now_ms - _last_gas_calibration_publish_ms < TELEMETRY_PUBLISH_PERIOD_MS) {
+        return;
+    }
+    _last_gas_calibration_publish_ms = now_ms;
+    gcs().send_named_int("TC_STATE", static_cast<int8_t>(_gas_calibration_state));
+    gcs().send_named_int("TC_ERROR", _gas_calibration_error);
+    gcs().send_named_int("TC_PWM", _gas_calibration_pwm);
+    gcs().send_named_int("TC_GEAR", gear_code(_telemetry_gear));
+}
+
+bool CFMotoDBW::update_gas_calibration(bool armed, bool failsafe, float ground_speed,
+                                       uint32_t now_ms)
+{
+    const int8_t command = _gas_calibration_command.get();
+    if (command != 0) {
+        _gas_calibration_command.set_and_save(0);
+        if (command == 2) {
+            abort_gas_calibration(16);
+        } else if (command == 1) {
+            int8_t error = 0;
+            if (_gas_calibration_state == GasCalibrationState::running ||
+                !gas_calibration_safety_ok(armed, failsafe, ground_speed, error)) {
+                abort_gas_calibration(error == 0 ? 17 : error);
+            } else {
+                start_gas_calibration();
+            }
+        }
+    }
+
+    if (_gas_calibration_state != GasCalibrationState::running) {
+        publish_gas_calibration(now_ms);
+        return false;
+    }
+
+    int8_t error = 0;
+    if (!gas_calibration_safety_ok(armed, failsafe, ground_speed, error)) {
+        abort_gas_calibration(error);
+        publish_gas_calibration(now_ms);
+        return false;
+    }
+
+    if (!engine_running()) {
+        _gas_calibration_pwm = constrained_pwm(_gas_idle_pwm);
+    } else {
+        const uint16_t commanded_pwm = rc_channel_pwm(_gas_calibration_pwm_channel);
+        if (commanded_pwm == 0) {
+            abort_gas_calibration(14);
+            publish_gas_calibration(now_ms);
+            return false;
+        }
+        _gas_calibration_pwm = commanded_pwm;
+    }
+    publish_gas_calibration(now_ms);
+    return true;
+}
+
+void CFMotoDBW::update_engine(bool armed, bool failsafe, bool throttle_is_neutral, float ground_speed,
+                              uint32_t now_ms, bool gas_calibration_active)
 {
     if (_engine_enable.get() == 0) {
         set_relay(1, false);
@@ -1610,7 +1786,22 @@ void CFMotoDBW::update_engine(bool armed, bool failsafe, bool throttle_is_neutra
     const bool ignition_requested = rc_switch_high(_ignition_rc_channel);
     const bool start_requested = rc_switch_high(_starter_rc_channel);
     const bool stopped = fabsf(ground_speed) <= MAX(_shift_speed_max.get(), 0.0f);
-    const bool gearbox_safe = (_selected_gear == Gear::park || _selected_gear == Gear::neutral) && gear_feedback_matches();
+    const bool calibration_gearbox_safe = telemetry_healthy() &&
+                                          (_telemetry_gear == Gear::park || _telemetry_gear == Gear::neutral);
+    const bool normal_gearbox_safe = (_selected_gear == Gear::park || _selected_gear == Gear::neutral) &&
+                                     gear_feedback_matches();
+    const bool gearbox_safe = gas_calibration_active ? calibration_gearbox_safe : normal_gearbox_safe;
+
+    if (_gas_calibration_shutdown_latched) {
+        set_relay(1, false);
+        set_relay(0, false);
+        _engine_state = EngineState::off;
+        _engine_retry_count = 0;
+        if (!ignition_requested && !start_requested) {
+            _gas_calibration_shutdown_latched = false;
+        }
+        return;
+    }
 
     if (!ignition_requested) {
         set_relay(1, false);
@@ -1630,7 +1821,8 @@ void CFMotoDBW::update_engine(bool armed, bool failsafe, bool throttle_is_neutra
         return;
     }
 
-    if (failsafe || !start_requested || !throttle_is_neutral || !stopped || !gearbox_safe || !armed) {
+    if (failsafe || !start_requested || !throttle_is_neutral || !stopped || !gearbox_safe ||
+        (!armed && !gas_calibration_active)) {
         set_relay(1, false);
         if (!start_requested && _engine_state != EngineState::running) {
             _engine_state = EngineState::off;
@@ -1732,6 +1924,19 @@ void CFMotoDBW::update(bool armed, bool failsafe, float ground_speed)
     const float brake_pct = rc_channel_positive_pct(_brake_rc_channel);
     const bool throttle_is_neutral = gas_pct <= deadzone && brake_pct <= deadzone;
 
+    if (update_gas_calibration(armed, failsafe, ground_speed, now_ms)) {
+        _throttle_release_required = true;
+        set_relay(2, false);
+        set_relay(3, false);
+        update_engine(armed, false, throttle_is_neutral, ground_speed, now_ms, true);
+        write_outputs({
+            _gas_calibration_pwm,
+            constrained_pwm(_brake_hold_pwm),
+            gear_pwm(_telemetry_gear),
+        });
+        return;
+    }
+
     if (update_calibration(armed, failsafe, throttle_is_neutral, ground_speed, now_ms)) {
         _throttle_release_required = true;
         set_relay(1, false);
@@ -1750,7 +1955,7 @@ void CFMotoDBW::update(bool armed, bool failsafe, float ground_speed)
         _selected_gear = Gear::neutral;
         _target_gear = Gear::neutral;
         _shift_state = ShiftState::steady;
-        update_engine(armed, failsafe, throttle_is_neutral, ground_speed, now_ms);
+        update_engine(armed, failsafe, throttle_is_neutral, ground_speed, now_ms, false);
         update_driveline(failsafe, throttle_is_neutral, ground_speed);
         update_accessories(failsafe);
         write_outputs(safe_outputs());
@@ -1767,7 +1972,7 @@ void CFMotoDBW::update(bool armed, bool failsafe, float ground_speed)
             _target_gear = Gear::neutral;
             _shift_state = ShiftState::steady;
         }
-        update_engine(armed, failsafe, throttle_is_neutral, ground_speed, now_ms);
+        update_engine(armed, failsafe, throttle_is_neutral, ground_speed, now_ms, false);
         update_driveline(failsafe, throttle_is_neutral, ground_speed);
         update_accessories(failsafe);
         write_outputs(safe_outputs());
@@ -1776,7 +1981,7 @@ void CFMotoDBW::update(bool armed, bool failsafe, float ground_speed)
 
     if (failsafe) {
         _throttle_release_required = true;
-        update_engine(armed, true, throttle_is_neutral, ground_speed, now_ms);
+        update_engine(armed, true, throttle_is_neutral, ground_speed, now_ms, false);
         update_driveline(true, throttle_is_neutral, ground_speed);
         update_accessories(true);
         write_outputs(safe_outputs());
@@ -1786,14 +1991,14 @@ void CFMotoDBW::update(bool armed, bool failsafe, float ground_speed)
     const Gear requested = requested_gear();
     if (requested == Gear::unknown) {
         _throttle_release_required = true;
-        update_engine(armed, true, throttle_is_neutral, ground_speed, now_ms);
+        update_engine(armed, true, throttle_is_neutral, ground_speed, now_ms, false);
         update_driveline(true, throttle_is_neutral, ground_speed);
         update_accessories(true);
         write_outputs(safe_outputs());
         return;
     }
     update_shift(requested, throttle_is_neutral, ground_speed, now_ms);
-    update_engine(armed, false, throttle_is_neutral, ground_speed, now_ms);
+    update_engine(armed, false, throttle_is_neutral, ground_speed, now_ms, false);
     update_driveline(false, throttle_is_neutral, ground_speed);
     update_accessories(false);
 
