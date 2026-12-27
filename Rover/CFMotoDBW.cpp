@@ -983,7 +983,7 @@ void CFMotoDBW::update_telemetry()
         init();
     }
     if (_telemetry_uart != nullptr) {
-        int16_t bytes_available = MIN(_telemetry_uart->available(), 128);
+        int16_t bytes_available = static_cast<int16_t>(MIN(_telemetry_uart->available(), 128U));
         while (bytes_available-- > 0) {
             const int16_t value = _telemetry_uart->read();
             if (value < 0) {
